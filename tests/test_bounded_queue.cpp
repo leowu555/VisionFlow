@@ -1,35 +1,18 @@
 #include <atomic>
 #include <chrono>
-#include <cstdlib>
-#include <exception>
-#include <functional>
-#include <iostream>
 #include <memory>
 #include <stdexcept>
-#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "test_harness.hpp"
 #include "visionflow/bounded_queue.hpp"
 #include "visionflow/frame.hpp"
 
 namespace {
 
 using visionflow::BoundedQueue;
-
-// Minimal test harness: a failed CHECK throws, which fails the current test.
-struct CheckFailure : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-#define CHECK(condition)                                                                    \
-    do {                                                                                    \
-        if (!(condition)) {                                                                 \
-            throw CheckFailure(std::string(__FILE__) + ":" + std::to_string(__LINE__) + \
-                               ": CHECK(" #condition ") failed");                          \
-        }                                                                                   \
-    } while (false)
 
 // How long to wait before asserting that a thread is still blocked. Blocking
 // can't be proven without waiting; if this is too short the "still blocked"
@@ -358,15 +341,10 @@ void testManyProducersManyConsumers() {
     CHECK(queue.empty());
 }
 
-struct TestCase {
-    const char* name;
-    std::function<void()> run;
-};
-
 }  // namespace
 
 int main() {
-    const std::vector<TestCase> tests = {
+    return visionflow::test::runTests({
         {"constructor rejects capacity 0", testConstructorRejectsZeroCapacity},
         {"FIFO ordering", testFifoOrdering},
         {"size/capacity/empty", testSizeCapacityEmpty},
@@ -383,22 +361,5 @@ int main() {
         {"move-only type", testMoveOnlyType},
         {"Frame is moved without copying pixels", testFrameIsMovedWithoutCopyingPixels},
         {"many producers, many consumers", testManyProducersManyConsumers},
-    };
-
-    int failures = 0;
-    for (const auto& test : tests) {
-        // Flushed so that if a test hangs, the timeout output shows which one.
-        std::cout << "[RUN ] " << test.name << std::endl;
-        try {
-            test.run();
-            std::cout << "[PASS] " << test.name << std::endl;
-        } catch (const std::exception& e) {
-            ++failures;
-            std::cout << "[FAIL] " << test.name << ": " << e.what() << std::endl;
-        }
-    }
-
-    std::cout << (tests.size() - static_cast<std::size_t>(failures)) << "/" << tests.size()
-              << " tests passed\n";
-    return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    });
 }

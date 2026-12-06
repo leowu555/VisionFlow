@@ -18,6 +18,7 @@ endif()
 option(VISIONFLOW_BUILD_TESTS "Build VisionFlow tests" ON)
 
 find_package(OpenCV REQUIRED COMPONENTS core imgproc videoio highgui)
+find_package(Threads REQUIRED)
 
 function(visionflow_enable_warnings target)
     if(MSVC)
@@ -30,6 +31,8 @@ endfunction()
 # Core library: everything except the application entry point, so later
 # phases (and tests) can link against it without pulling in main().
 add_library(visionflow_core
+    src/display_sink.cpp
+    src/pipeline.cpp
     src/video_source.cpp
 )
 target_include_directories(visionflow_core
@@ -39,6 +42,7 @@ target_include_directories(visionflow_core
 target_link_libraries(visionflow_core
     PUBLIC
         ${OpenCV_LIBS}
+        Threads::Threads
 )
 target_include_directories(visionflow_core SYSTEM PUBLIC ${OpenCV_INCLUDE_DIRS})
 visionflow_enable_warnings(visionflow_core)

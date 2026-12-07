@@ -1,185 +1,188 @@
 # VisionFlow
 
-VisionFlow is a real-time, distributed computer vision platform written primarily in modern C++.
-The long-term goal is a system that ingests video from many sources, runs vision workloads on the
-frames, and distributes that work across processes and machines with low latency.
+VisionFlow is a real-time computer vision platform I'm building in modern C++ (C++20, OpenCV).
+The end goal is a distributed system: video comes in from cameras and files, frames get run
+through detection and tracking, and the work is spread across processes and machines while
+keeping latency low.
 
-The project is built incrementally, one phase at a time. Each phase leaves the repository in a
-working state.
+I'm building it in small phases, and each one leaves the project in a working, tested state.
+Right now it's a multithreaded video pipeline with live-stream handling. There's no ML or
+networking yet.
 
-## Phase 1 — video ingestion foundation
+## Status
 
-Phase 1 implemented a single-process, single-threaded video viewer (Phase 3 later split its loop
-across two threads):
+- [x] Phase 1: video ingestion from a webcam or video file, with an FPS overlay
+- [x] Phase 2: thread-safe bounded queue with blocking, non-blocking, and close/drain operations
+- [x] Phase 3: capture and display split into a producer/consumer pipeline with clean shutdown
+- [x] Phase 4: frame dropping for live cameras, and capture-to-display latency tracking
+- [ ] Object detection (OpenCV DNN or ONNX Runtime)
+- [ ] Multiple processing workers
+- [ ] Tracking across frames
+- [ ] Networking / distributed processing
+- [ ] Storage and API for results
+- [ ] Docker packaging
 
-- `visionflow::Frame` (`include/visionflow/frame.hpp`): a frame ID, a `std::chrono::steady_clock`
-  capture timestamp, and the `cv::Mat` image.
-- `visionflow::VideoSource` (`include/visionflow/video_source.hpp`, `src/video_source.cpp`): an
-  RAII wrapper around `cv::VideoCapture` that opens a webcam or video file, reads frames, exposes
-  the reported FPS, width, and height, and releases the source on destruction.
-- `src/main.cpp`: opens a source, reads frames in a loop, stamps each with a monotonically
-  increasing ID and a timestamp, displays it with an overlay of the frame ID and observed FPS, and
-  exits cleanly on `q`, on window close, or at end of stream.
+## Quick start
 
-## Phase 2 — thread-safe bounded queue
-
-`visionflow::BoundedQueue<T>` (`include/visionflow/bounded_queue.hpp`) is a header-only,
-fixed-capacity FIFO queue built on `std::mutex`, `std::condition_variable`, and `std::deque`. It is
-the building block later phases will use to hand `Frame` objects from a capture thread to
-processing threads. Phase 3 uses it between the capture and processing threads.
-
-**Why bounded?** Capture and processing run at different speeds. An unbounded queue between them
-grows without limit whenever processing falls behind, consuming memory and adding latency.
-
-**Backpressure** is what a bounded queue gives you instead: when the queue is full, `push()` blocks
-the producer until a consumer makes room, so a slow consumer automatically slows the producer down.
-`try_push()` is the non-blocking alternative: it returns `false` when full, letting the caller
-decide what to do (for example, drop the frame).
-
-**`close()`** marks the end of the stream. After it is called:
-
-- no new items are accepted (`push()` and `try_push()` return `false`);
-- every thread blocked in `push()` or `pop()` wakes up;
-- items already queued can still be drained, and `pop()` returns `false` only once the queue is
-  both closed and empty.
-
-Calling `close()` more than once is harmless.
-
-Items are moved in and out, so move-only types and `Frame` (whose `cv::Mat` pixels are shared, not
-copied) work without deep copies. If a push fails, the item passed to it is discarded.
-
-### Running the tests
+You need a C++20 compiler, CMake 3.16+, and OpenCV 4 or 5 (I'm on 5.1 from Homebrew).
 
 ```sh
-cmake -S . -B build
-cmake --build build
-ctest --test-dir build --output-on-failure
-```
-
-Or run a test binary directly for per-test output, e.g. `./build/tests/test_bounded_queue` or
-`./build/tests/test_pipeline`. Tests are built by default; pass `-DVISIONFLOW_BUILD_TESTS=OFF` to
-skip them.
-
-## Phase 3 — producer/consumer pipeline
-
-The video loop is now split across two threads that communicate only through a
-`BoundedQueue<Frame>`:
-
-```
-  VideoSource (FrameReader)
-        |  read()
-        v
-  +----------------+      push()      +-------------------------+
-  | capture thread | ---------------> | BoundedQueue<Frame> (8) |
-  +----------------+   blocks when    +-------------------------+
-   assigns id +        full                        | pop()
-   timestamp                                       v
-                                      +-------------------------+
-                                      | processing thread       |
-                                      | (main thread)           |
-                                      |  DisplaySink: overlay,  |
-                                      |  imshow, 'q', close     |
-                                      +-------------------------+
-```
-
-- `visionflow::Pipeline` (`include/visionflow/pipeline.hpp`) owns the frame reader, the queue, the
-  capture thread, and the shutdown flag. `run(consumer)` starts capture and runs the consumer loop
-  on the calling thread.
-- `visionflow::FrameReader` is the interface the capture thread reads from; `VideoSource`
-  implements it. `visionflow::FrameConsumer` is the interface the processing loop delivers to;
-  `visionflow::DisplaySink` implements it with the Phase 1 overlay and key handling.
-- Processing runs on the main thread rather than a second worker because OpenCV's macOS window
-  backend (Cocoa) only allows windowing calls from the main thread.
-
-**Why separate capture and processing?** Reading from a camera or decoder and processing a frame
-take different, variable amounts of time. On separate threads, capture of frame N+1 overlaps
-processing of frame N, and later phases can make the processing side heavier (detection, tracking)
-without rewriting the capture code.
-
-**Backpressure.** The queue holds at most `kDefaultQueueCapacity` (8) frames. If processing is
-slower than capture, the queue fills and the capture thread blocks in `push()` until a frame is
-consumed, so memory use stays bounded and capture never runs more than about 8 frames ahead.
-No frames are dropped in this phase.
-
-**Shutdown flow.** Every path ends the same way: the queue gets closed, both loops exit, and the
-capture thread is joined before `run()` returns.
-
-- *End of video / capture failure:* the reader returns no frame (or throws). The capture thread
-  closes the queue and exits. The processing loop displays the frames still queued, then `pop()`
-  returns `false` and `run()` returns. A reader exception is rethrown from `run()`.
-- *`q` or window closed:* `DisplaySink` returns `Stop`. The pipeline calls `requestStop()`, which
-  sets an atomic stop flag and closes the queue. A capture thread blocked in `push()` wakes and
-  exits; one inside `read()` sees the flag after that read returns.
-- *Exception in processing:* the pipeline requests stop, joins the capture thread, and rethrows.
-- `requestStop()` is safe to call from any thread, any number of times. The `Pipeline` destructor
-  also stops and joins, as a backstop.
-
-### Manual test procedure (webcam and keyboard)
-
-These need a camera and a person, so they are not covered by the automated tests.
-
-1. `./build/visionflow` — the webcam opens (grant camera permission on first run). The overlay
-   shows an increasing frame number and an FPS near the camera's rate.
-2. Press `q` with the video window focused. Expect `Quit requested at frame N.` then
-   `Stopped after displaying N+1 of M captured frames.`, and the process exits promptly with code 0
-   (`echo $?`).
-3. Run again and close the window with its close button. Expect `Window closed at frame N.` and a
-   clean exit.
-4. `./build/visionflow 1` with a second camera (or expect a clear "Failed to open camera 1" error
-   without one).
-5. `./build/visionflow assets/<video>` — plays at its native rate and exits with
-   `End of stream after N frames.` Pressing `q` mid-video also exits cleanly.
-
-There is no machine learning, networking, or persistence yet.
-
-## Project layout
-
-```
-CMakeLists.txt
-include/visionflow/   Public headers
-src/                  Library sources and the application entry point
-tests/                Test executables (registered with CTest)
-assets/               Local sample videos (video files here are git-ignored)
-```
-
-## Dependencies
-
-- A C++20 compiler (Apple Clang 14+, GCC 10+, or MSVC 2019 16.10+)
-- CMake 3.16+
-- OpenCV 4.x or 5.x (verified with 5.1) with the `core`, `imgproc`, `videoio`, and `highgui` modules
-
-macOS (Homebrew):
-
-```sh
+# macOS
 brew install cmake opencv
-```
-
-Ubuntu/Debian:
-
-```sh
+# Ubuntu / Debian
 sudo apt install build-essential cmake libopencv-dev
 ```
 
-## Build
+Build and run the tests:
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
-If CMake cannot find OpenCV, point it at the install, e.g.
-`-DOpenCV_DIR=$(brew --prefix opencv)/lib/cmake/opencv5` (or `opencv4` for OpenCV 4.x).
+If CMake can't find OpenCV, pass
+`-DOpenCV_DIR=$(brew --prefix opencv)/lib/cmake/opencv5` (use `opencv4` for OpenCV 4).
 
-## Run
+Run it:
 
 ```sh
-./build/visionflow                 # default webcam (index 0)
-./build/visionflow 1               # webcam at index 1
-./build/visionflow assets/demo.mp4 # video file
+./build/visionflow                      # webcam 0
+./build/visionflow 1                    # webcam 1
+./build/visionflow path/to/video.mp4    # video file
 ./build/visionflow --help
 ```
 
-Press `q` in the video window to quit. Video files are played back at their native frame rate.
+Press `q` or close the window to quit. On macOS, your terminal needs camera access the first time
+(System Settings > Privacy & Security > Camera).
 
-On macOS, the terminal app you launch from needs camera permission
-(System Settings → Privacy & Security → Camera) to open a webcam.
+There are two options for experimenting with how the pipeline behaves under load:
+
+```sh
+./build/visionflow --simulate-work-ms 80          # pretend each frame takes 80 ms to process
+./build/visionflow --overflow block               # never drop frames, even on a camera
+./build/visionflow --overflow drop-oldest clip.mp4
+```
+
+`--simulate-work-ms` is a placeholder for the detection step that comes later. It just sleeps
+before each frame is shown.
+
+## How it works
+
+```
+  VideoSource
+      |  read()
+      v
+  capture thread  -- stamps each frame with an ID and a steady_clock timestamp
+      |  push()
+      v
+  BoundedQueue<Frame>
+      |  pop()
+      v
+  main thread: DisplaySink  -- overlay, imshow, 'q' / window close
+```
+
+Capture runs on its own thread and hands frames to the main thread through a fixed-size,
+thread-safe queue (`BoundedQueue<T>`, built on a mutex, two condition variables, and a
+`std::deque`). Display has to stay on the main thread, because OpenCV's macOS window backend
+crashes if `imshow` is called from anywhere else. I checked this: it throws an `NSException`.
+
+`Pipeline` owns the source, the queue, and the capture thread. It takes any `FrameReader` as input
+and any `FrameConsumer` as output, which means the tests can drive the real threading code with
+fake cameras and fake consumers.
+
+What happens when the queue fills up depends on the source:
+
+| Source      | Policy        | Queue size | When processing falls behind                       |
+|-------------|---------------|------------|----------------------------------------------------|
+| Video file  | `block`       | 8          | capture waits, so no frames are lost               |
+| Camera      | `drop-oldest` | 2          | the oldest queued frame is thrown away, so the view stays close to live |
+
+For a file you want every frame. For a camera you'd rather skip frames than fall seconds behind
+reality. The camera queue is small on purpose, since each frame sitting in it adds one frame
+period of delay.
+
+Shutdown works the same way no matter how it starts (`q`, closing the window, end of video, an
+error): the queue is closed, which wakes any thread waiting on it, and the capture thread is
+joined before `run()` returns. At the end of a video, frames still in the queue are displayed
+before the program exits. When you quit, they're discarded. No thread is ever detached.
+
+The overlay shows frame ID, FPS, average capture-to-display latency over the last second, and the
+number of frames dropped so far:
+
+```
+Frame 812 | FPS 29.9 | Lat 41 ms | Drop 37
+```
+
+On exit it prints where every frame went. The numbers always add up:
+`captured = displayed + dropped + discarded`.
+
+## Results so far
+
+These are measured on an Apple Silicon Mac with a generated 640x480, 30 FPS, 150-frame (5 second)
+test video, using a Release build.
+
+| Run                                              | Wall time | Displayed | Dropped | Avg latency | Max latency |
+|--------------------------------------------------|-----------|-----------|---------|-------------|-------------|
+| default (`block`)                                | 5.96 s    | 150       | 0       | 324 ms      | 361 ms      |
+| `--simulate-work-ms 20`                          | 5.64 s    | 150       | 0       | 336 ms      | 360 ms      |
+| `--simulate-work-ms 100`                         | 17.74 s   | 150       | 0       | 1117 ms     | 1200 ms     |
+| `--overflow drop-oldest --simulate-work-ms 100`  | 0.57 s    | 3         | 147     | 248 ms      | 385 ms      |
+
+Playback runs at the right speed: 150 frames at 30 FPS take 5 seconds, plus about half a second
+of startup. Adding 20 ms of work per frame doesn't slow it down, because the pacing absorbs it.
+
+Blocking never loses a frame, but it builds a backlog. With a file, decoding is far faster than
+display, so the queue stays full: 8 frames waiting, about 270 ms of video, which is where the
+~320 ms latency comes from. With 100 ms of work per frame, the backlog grows past a second. On a
+live camera, that backlog would be lag you can actually see.
+
+Drop-oldest keeps latency bounded. Under the same 100 ms load it stays around 250 ms, but most
+frames get skipped. That's the right trade for a camera and the wrong one for a file, which is
+why each source gets a different default.
+
+There are 44 automated tests across three executables, and they run in about 2 seconds:
+
+| Test binary            | Tests | Covers |
+|------------------------|-------|--------|
+| `test_bounded_queue`   | 22    | FIFO order, blocking and wakeups, close/drain, drop-oldest eviction, move-only types, a 4x4 producer/consumer stress test |
+| `test_pipeline`        | 18    | end of stream, stop requests from any thread, exceptions on either thread, backpressure limits, drop accounting, drop-oldest vs. block latency |
+| `test_latency_tracker` | 4     | averages, maxima, and window resets |
+
+To check that the tests actually catch bugs, I broke the code on purpose in a few ways: removed
+the wakeups in `close()`, skipped closing the queue on shutdown, ignored the stop flag, stopped
+counting drops, and evicted the newest frame instead of the oldest. Every one of those made a
+test fail or hang (CTest's 30 s timeout turns a hang into a failure).
+
+Webcam numbers aren't in the table yet. Everything above comes from video files and the
+automated tests.
+
+## Project layout
+
+```
+include/visionflow/
+  frame.hpp             Frame: id, capture timestamp, cv::Mat
+  frame_reader.hpp      interface for anything that produces images
+  video_source.hpp      webcam / video file reader (wraps cv::VideoCapture)
+  bounded_queue.hpp     thread-safe bounded queue (header-only)
+  pipeline.hpp          capture thread + queue + shutdown coordination
+  display_sink.hpp      OpenCV window, overlay, keyboard handling
+  fps_counter.hpp       rolling FPS
+  latency_tracker.hpp   rolling and overall latency
+src/                    implementations and main.cpp (argument parsing and wiring)
+tests/                  test executables, plus a small CHECK-based test harness
+assets/                 local sample videos (git-ignored)
+```
+
+## Manual checks
+
+Some things need a real camera and a person at the keyboard:
+
+1. Run `./build/visionflow`. The webcam opens, and the frame count and FPS update.
+2. Press `q`. It prints the quit message and a summary, then exits with code 0 (check with
+   `echo $?`).
+3. Run it again and close the window instead. It should exit just as cleanly.
+4. Run `./build/visionflow --simulate-work-ms 100`. `Drop` climbs while `Lat` stays steady, and
+   the motion is choppy but current.
+5. Run `./build/visionflow --overflow block --simulate-work-ms 100`. `Drop` stays at 0, `Lat`
+   climbs, and if you wave your hand the video visibly lags behind.
